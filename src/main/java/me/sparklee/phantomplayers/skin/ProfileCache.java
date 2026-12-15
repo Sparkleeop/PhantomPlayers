@@ -2,7 +2,7 @@ package me.sparklee.phantomplayers.skin;
 
 import me.sparklee.phantomplayers.names.NameRules;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -10,7 +10,14 @@ public final class ProfileCache {
 
     private long successTtlMillis;
     private long negativeTtlMillis;
-    private final Map<String, CacheEntry> entries = new HashMap<>();
+    // Bound both the live cache and the YAML snapshot; all LRU access is under this object's lock.
+    static final int LIMIT = 1024;
+    private final Map<String, CacheEntry> entries = new LinkedHashMap<>(128, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CacheEntry> eldest) {
+            return size() > LIMIT;
+        }
+    };
 
     public ProfileCache(long successTtlMillis, long negativeTtlMillis) {
         this.successTtlMillis = Math.max(0L, successTtlMillis);

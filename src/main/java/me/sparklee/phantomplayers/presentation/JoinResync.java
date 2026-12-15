@@ -24,11 +24,11 @@ final class JoinResync {
                          Consumer<RuntimeException> failure) {
         for (long delay : RETRY_DELAYS) {
             try {
-                scheduler.runGlobalLater(delay, () -> {
+                scheduler.runGlobalLater(delay, () -> scheduler.runForPlayer(viewer, () -> {
                     if (viewer.isOnline()) {
                         retry.run();
                     }
-                });
+                }));
             } catch (RuntimeException exception) {
                 failure.accept(exception);
                 return;

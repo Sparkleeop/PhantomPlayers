@@ -19,9 +19,9 @@ public final class ChatManager {
     private final Metrics metrics;
     private final Path file;
 
-    private ChatConfig config = ChatConfig.defaults();
-    private ChatEngine engine;
-    private boolean broadcastToConsole = true;
+    private volatile ChatConfig config = ChatConfig.defaults();
+    private volatile ChatEngine engine;
+    private volatile boolean broadcastToConsole = true;
 
     public ChatManager(Plugin plugin, SchedulerService scheduler, PopulationRegistry registry, Metrics metrics) {
         this.plugin = plugin;
@@ -75,11 +75,10 @@ public final class ChatManager {
         public void broadcast(String line) {
             Component message = Component.text(line);
             if (broadcastToConsole) {
-                Bukkit.getServer().sendMessage(message);
-            } else {
-                for (var player : Bukkit.getOnlinePlayers()) {
-                    player.sendMessage(message);
-                }
+                Bukkit.getConsoleSender().sendMessage(message);
+            }
+            for (var player : Bukkit.getOnlinePlayers()) {
+                scheduler.runForPlayer(player, () -> player.sendMessage(message));
             }
             metrics.chatLine();
         }

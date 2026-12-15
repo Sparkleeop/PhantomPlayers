@@ -33,6 +33,11 @@ public final class MojangProfileLookup implements ProfileLookup {
     }
 
     @Override
+    public void shutdown() {
+        client.shutdownNow();
+    }
+
+    @Override
     public LookupOutcome lookup(String username) throws IOException, InterruptedException {
         String encodedName = URLEncoder.encode(username, StandardCharsets.UTF_8);
         HttpResponse<String> nameResponse = get(NAME_ENDPOINT + encodedName);

@@ -167,4 +167,26 @@ class SkinManagerTest {
         assertEquals("cached", manager.resolve("cached").get(2, TimeUnit.SECONDS).value());
         assertEquals(0, calls.get());
     }
+
+    @Test
+    void overloadNeverRunsOnCallerAndShutdownSettlesQueue() throws Exception {
+        var pool = SkinService.newLookupPool(1, Executors.defaultThreadFactory());
+        CountDownLatch gate = new CountDownLatch(1);
+        manager = new SkinManager(new ProfileCache(1000, 100), name -> {
+            gate.await();
+            return LookupOutcome.notFound("none");
+        }, pool, 1, 0, 0, ignored -> {}, clock::get, () -> SkinData.EMPTY,
+                warnings::add, cacheChanges::incrementAndGet);
+        List<CompletableFuture<SkinData>> pending = new ArrayList<>();
+        for (int i = 0; i <= SkinService.MAX_QUEUED; i++) {
+            pending.add(manager.resolve("User" + i));
+        }
+        assertEquals(SkinService.MAX_QUEUED, pool.getQueue().size());
+        assertTrue(manager.resolve("Overflow").isDone());
+        manager.close();
+        gate.countDown();
+        assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS));
+        assertTrue(pending.stream().allMatch(CompletableFuture::isDone));
+        assertEquals(0, cacheChanges.get());
+    }
 }

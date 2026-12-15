@@ -49,6 +49,8 @@ public final class IdentityManager {
     private final Map<String, String> overrideNames = new LinkedHashMap<>();
     private boolean dirty;
     private long version;
+    private long countedVersion = -1;
+    private int enabledCount;
 
     public IdentityManager(Path dataFolder, Logger logger) {
         this.file = dataFolder.resolve("players.yml");
@@ -97,6 +99,29 @@ public final class IdentityManager {
         return created;
     }
 
+    public synchronized void releaseTransient(String name) {
+        String key = NameRules.key(name);
+        if (!overrideNames.containsKey(key) && identities.remove(key) != null) {
+            version++;
+        }
+    }
+
+    // The source was parsed off-thread and is no longer mutated after publication.
+    public synchronized void replaceWith(IdentityManager source) {
+        identities.clear();
+        identities.putAll(source.identities);
+        spawnPool.clear();
+        spawnPool.addAll(source.spawnPool);
+        disabled.clear();
+        disabled.addAll(source.disabled);
+        customUuids.clear();
+        customUuids.putAll(source.customUuids);
+        overrideNames.clear();
+        overrideNames.putAll(source.overrideNames);
+        dirty = source.dirty;
+        version++;
+    }
+
     public synchronized FakeIdentity get(String name) {
         return identities.get(NameRules.key(name));
     }
@@ -131,12 +156,17 @@ public final class IdentityManager {
     }
 
     public synchronized int enabledCount() {
+        if (countedVersion == version) {
+            return enabledCount;
+        }
         int count = 0;
         for (FakeIdentity identity : identities.values()) {
             if (identity.enabled()) {
                 count++;
             }
         }
+        countedVersion = version;
+        enabledCount = count;
         return count;
     }
 

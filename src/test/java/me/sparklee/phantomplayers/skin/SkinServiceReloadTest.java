@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SkinServiceReloadTest {
 
     private static final class FakeScheduler implements SchedulerService {
+        private final java.util.List<Runnable> saves = new java.util.ArrayList<>();
+
         @Override
         public Cancellable runGlobal(Runnable task) {
             return Cancellable.NOOP;
@@ -30,6 +32,7 @@ class SkinServiceReloadTest {
 
         @Override
         public Cancellable runGlobalLater(long delayTicks, Runnable task) {
+            saves.add(task);
             return Cancellable.NOOP;
         }
 
@@ -74,10 +77,13 @@ class SkinServiceReloadTest {
 
     @Test
     void reloadKeepsResolvedCacheEntries(@TempDir Path folder) throws Exception {
-        SkinService service = new SkinService(plugin(folder), new FakeScheduler(), new Metrics());
+        FakeScheduler scheduler = new FakeScheduler();
+        SkinService service = new SkinService(plugin(folder), scheduler, new Metrics());
         service.apply(profiles(1L, 10L));
         service.resolve("Ghost").get(2, TimeUnit.SECONDS);
         assertEquals(1, service.cacheSize());
+        assertEquals(1, scheduler.saves.size());
+        scheduler.saves.getFirst().run();
         assertTrue(new File(folder.toFile(), "cache/profiles.yml").exists());
 
         service.apply(profiles(2L, 20L));
@@ -97,5 +103,19 @@ class SkinServiceReloadTest {
         service.apply(settings);
         assertEquals(1, service.cacheSize());
         service.close();
+    }
+
+    @Test
+    void coalescesBurstAndFlushesOnClose(@TempDir Path folder) throws Exception {
+        FakeScheduler scheduler = new FakeScheduler();
+        SkinService service = new SkinService(plugin(folder), scheduler, new Metrics());
+        service.apply(profiles(1, 10));
+        for (int i = 0; i < 100; i++) {
+            service.resolve("Test" + i).get(2, TimeUnit.SECONDS);
+        }
+        assertEquals(1, scheduler.saves.size());
+        service.close();
+        scheduler.saves.getFirst().run();
+        assertTrue(java.nio.file.Files.readString(folder.resolve("cache/profiles.yml")).contains("test99"));
     }
 }

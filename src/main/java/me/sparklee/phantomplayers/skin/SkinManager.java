@@ -70,6 +70,11 @@ public final class SkinManager implements AutoCloseable {
             return existing;
         }
 
+        if (closed.get()) {
+            inFlight.remove(key, future);
+            future.complete(fallback.get());
+            return future;
+        }
         try {
             executor.execute(() -> performLookup(username, key, future));
         } catch (RuntimeException exception) {
@@ -120,7 +125,13 @@ public final class SkinManager implements AutoCloseable {
             }
 
             SkinData stored = outcome.status() == LookupStatus.FOUND ? outcome.skin() : SkinData.EMPTY;
-            cache.put(username, new CacheEntry(stored, outcome.status(), clock.getAsLong()));
+            synchronized (closed) {
+                if (closed.get() || Thread.currentThread().isInterrupted()) {
+                    future.complete(fallback.get());
+                    return;
+                }
+                cache.put(username, new CacheEntry(stored, outcome.status(), clock.getAsLong()));
+            }
             cacheChanged.run();
 
             if (outcome.status() == LookupStatus.ERROR) {
@@ -169,8 +180,10 @@ public final class SkinManager implements AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
+        synchronized (closed) {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
         }
         for (Map.Entry<String, CompletableFuture<SkinData>> entry : inFlight.entrySet()) {
             entry.getValue().complete(fallback.get());
@@ -179,5 +192,6 @@ public final class SkinManager implements AutoCloseable {
         if (executor instanceof ExecutorService service) {
             service.shutdownNow();
         }
+        lookup.shutdown();
     }
 }

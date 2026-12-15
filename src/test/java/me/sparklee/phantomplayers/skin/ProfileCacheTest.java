@@ -62,4 +62,18 @@ class ProfileCacheTest {
         cache.prune(500);
         assertEquals(0, cache.size());
     }
+
+    @Test
+    void evictsColdProfilesUnderContinuousChurn() {
+        ProfileCache cache = new ProfileCache(1000, 100);
+        CacheEntry value = new CacheEntry(SkinData.EMPTY, LookupStatus.NOT_FOUND, 5);
+        cache.put("Hot", value);
+        for (int i = 0; i < 100_000; i++) {
+            cache.get("Hot", 6);
+            cache.put("Cold" + i, value);
+        }
+        assertEquals(ProfileCache.LIMIT, cache.size());
+        assertTrue(cache.get("Hot", 6).isPresent());
+        assertTrue(cache.get("Cold1", 6).isEmpty());
+    }
 }

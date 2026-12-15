@@ -26,13 +26,13 @@ public final class PaperSchedulerService implements SchedulerService {
     @Override
     public Cancellable runGlobalLater(long delayTicks, Runnable task) {
         return wrap(Bukkit.getGlobalRegionScheduler().runDelayed(plugin, scheduled -> task.run(),
-                Math.max(0L, delayTicks)));
+                Math.max(1L, delayTicks)));
     }
 
     @Override
     public Cancellable runGlobalRepeating(long delayTicks, long periodTicks, Runnable task) {
         return wrap(Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, scheduled -> task.run(),
-                Math.max(0L, delayTicks), Math.max(1L, periodTicks)));
+                Math.max(1L, delayTicks), Math.max(1L, periodTicks)));
     }
 
     @Override
@@ -53,17 +53,10 @@ public final class PaperSchedulerService implements SchedulerService {
         } catch (IllegalPluginAccessException disabled) {
             return Cancellable.NOOP;
         } catch (RuntimeException exception) {
-            plugin.getLogger().log(Level.WARNING, "Unable to schedule an entity task for "
-                    + player.getName() + "; retrying on the global scheduler", exception);
+            plugin.getLogger().log(Level.WARNING, "Unable to schedule player task", exception);
         }
-        if (!player.isOnline()) {
-            return Cancellable.NOOP;
-        }
-        try {
-            return runGlobal(task);
-        } catch (IllegalPluginAccessException disabled) {
-            return Cancellable.NOOP;
-        }
+        // Retired entities have no owner. Never run their tasks on the global thread.
+        return Cancellable.NOOP;
     }
 
     @Override

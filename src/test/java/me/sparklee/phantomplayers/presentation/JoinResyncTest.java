@@ -6,6 +6,7 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.junit.jupiter.api.Test;
+import me.sparklee.phantomplayers.config.Settings;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -19,6 +20,7 @@ class JoinResyncTest {
         private final List<Long> delays = new ArrayList<>();
         private final List<Runnable> tasks = new ArrayList<>();
         private RuntimeException failure;
+        private int timers;
 
         @Override
         public Cancellable runGlobal(Runnable task) {
@@ -37,7 +39,17 @@ class JoinResyncTest {
 
         @Override
         public Cancellable runGlobalRepeating(long delayTicks, long periodTicks, Runnable task) {
-            return Cancellable.NOOP;
+            timers++;
+            return new Cancellable() {
+                boolean cancelled;
+                public boolean isCancelled() { return cancelled; }
+                public void cancel() {
+                    if (!cancelled) {
+                        cancelled = true;
+                        timers--;
+                    }
+                }
+            };
         }
 
         @Override
@@ -47,6 +59,7 @@ class JoinResyncTest {
 
         @Override
         public Cancellable runForPlayer(Player player, Runnable task) {
+            task.run();
             return Cancellable.NOOP;
         }
 
@@ -105,5 +118,17 @@ class JoinResyncTest {
 
         assertEquals(1, failures.size());
         assertEquals(List.of(), scheduler.delays);
+    }
+
+    @Test
+    void timerCountStaysBoundedAcrossRestarts() {
+        FakeScheduler scheduler = new FakeScheduler();
+        PresentationManager manager = new PresentationManager(null, null, scheduler, null, Settings.defaults());
+        for (int i = 0; i < 1000; i++) {
+            manager.start();
+        }
+        assertEquals(2, scheduler.timers);
+        manager.stop();
+        assertEquals(0, scheduler.timers);
     }
 }

@@ -132,4 +132,22 @@ class IdentityManagerTest {
         assertTrue(rewritten.getStringList("disabled").isEmpty());
         assertFalse(rewritten.isConfigurationSection("uuids"));
     }
+
+    @Test
+    void transientChurnDoesNotRetainNamesOrDropConfiguredIdentities(@TempDir Path directory) {
+        IdentityManager manager = new IdentityManager(directory, LOGGER);
+        manager.load(NamePool.parse("Alpha"));
+        for (int i = 0; i < 100_000; i++) {
+            manager.ensure("Temp" + i);
+            manager.releaseTransient("temp" + i);
+        }
+        assertEquals(1, manager.enabledCount());
+        manager.ensure("Other");
+        assertEquals(2, manager.enabledCount());
+        manager.releaseTransient("Other");
+        assertEquals(1, manager.enabledCount());
+        manager.releaseTransient("ALPHA");
+        assertEquals(1, manager.size());
+        assertTrue(manager.contains("alpha"));
+    }
 }

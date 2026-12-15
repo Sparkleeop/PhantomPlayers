@@ -27,7 +27,8 @@ public record PlatformInfo(String minecraftVersion, String serverName, String bu
     }
 
     private static boolean isVerified(String minecraftVersion) {
-        return "1.21.11".equals(minecraftVersion) || minecraftVersion.startsWith("26.3");
+        return "1.21.11".equals(minecraftVersion) || "26.2".equals(minecraftVersion)
+                || minecraftVersion.startsWith("26.3");
     }
 
     private static boolean classPresent(String name) {
@@ -41,6 +42,6 @@ public record PlatformInfo(String minecraftVersion, String serverName, String bu
 
     public String summary() {
         return serverName + " " + bukkitVersion + " (Minecraft " + minecraftVersion
-                + (folia ? ", Folia" : ", Paper") + (verified ? ", verified" : ", untested") + ")";
+                + (folia ? ", Folia" : ", Paper") + (verified ? ", API checked" : ", untested") + ")";
     }
 }

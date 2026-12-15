@@ -49,6 +49,7 @@ tasks.test {
 
 tasks.jar {
     archiveBaseName.set("PhantomPlayers")
+    from("LICENSE") { into("META-INF") }
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
     manifest {
@@ -64,6 +65,7 @@ tasks.jar {
 val verifyTargets = listOf(
     "VerifyPaper121" to "io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT",
     "VerifyFolia121" to "dev.folia:folia-api:1.21.11-R0.1-SNAPSHOT",
+    "VerifyFolia262" to "dev.folia:folia-api:26.2.build.7-beta",
     "VerifyPaper263" to "io.papermc.paper:paper-api:26.3.build.206-stable",
     "VerifyFolia263" to "dev.folia:folia-api:26.3.build.3-alpha",
 )
@@ -82,7 +84,7 @@ listOf("VerifyPaper121", "VerifyFolia121").forEach { name ->
         options.release.set(21)
     }
 }
-listOf("VerifyPaper263", "VerifyFolia263").forEach { name ->
+listOf("VerifyFolia262", "VerifyPaper263", "VerifyFolia263").forEach { name ->
     tasks.named<JavaCompile>(verifySourceSets.getValue(name).compileJavaTaskName) {
         javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(25)) })
         options.release.set(25)

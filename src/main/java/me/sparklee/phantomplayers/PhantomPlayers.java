@@ -31,7 +31,6 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 public final class PhantomPlayers extends JavaPlugin {
 
@@ -49,6 +48,8 @@ public final class PhantomPlayers extends JavaPlugin {
     private ChatManager chatManager;
     private SpawnService spawnService;
     private PlaceholderIntegration placeholders;
+    private final AtomicBoolean reloading = new AtomicBoolean();
+    private volatile boolean stopping;
     private final AtomicBoolean placeholderLogged = new AtomicBoolean();
 
     @Override
@@ -128,7 +129,7 @@ public final class PhantomPlayers extends JavaPlugin {
 
         placeholders = new PlaceholderIntegration(
                 getServer().getPluginManager().getPlugin("PlaceholderAPI") != null);
-        if (placeholders.install(this::placeholderStats, getDescription().getVersion(),
+        if (placeholders.available() && placeholders.install(this::placeholderStats, getDescription().getVersion(),
                 expansion -> expansion.register()) && placeholderLogged.compareAndSet(false, true)) {
             getLogger().info("PlaceholderAPI expansion \"phantomplayers\" is registered.");
         }
@@ -152,6 +153,10 @@ public final class PhantomPlayers extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        stopping = true;
+        if (spawnService != null) {
+            spawnService.stop();
+        }
         if (placeholders != null) {
             placeholders.uninstall();
         }
@@ -160,6 +165,9 @@ public final class PhantomPlayers extends JavaPlugin {
         }
         if (presentation != null) {
             presentation.stop();
+        }
+        if (registry != null) {
+            registry.removeAll();
         }
         if (identityManager != null && identityManager.isDirty()) {
             try {
@@ -175,31 +183,63 @@ public final class PhantomPlayers extends JavaPlugin {
     }
 
     public void reloadAll(CommandSender sender) {
-        ConfigLoader.LoadResult configResult = configManager.parse();
-        ChatConfigLoader.Result chatResult = chatManager.load();
-        if (configResult.hasErrors() || chatResult.hasErrors()) {
-            reportErrors(sender, configResult.errors());
-            reportErrors(sender, chatResult.errors());
-            sender.sendMessage(Text.error("Reload aborted; no changes were applied."));
+        if (!reloading.compareAndSet(false, true)) {
+            sender.sendMessage(Text.warn("Reload already in progress."));
             return;
         }
-
-        NamePool pool;
-        try {
-            pool = namePoolManager.load();
-        } catch (IOException exception) {
-            sender.sendMessage(Text.error("Unable to read names.txt: " + exception.getMessage()));
-            return;
-        }
-
-        configManager.apply(configResult.settings());
-        identityManager.load(pool);
-        if (identityManager.isDirty()) {
+        var reply = spawnService.replyTo(sender);
+        var folder = getDataFolder().toPath();
+        var logger = getLogger();
+        sender.sendMessage(Text.info("Reading configuration..."));
+        scheduler.runAsync(() -> {
             try {
-                identityManager.saveNow();
-            } catch (IOException exception) {
-                getLogger().warning("Unable to save players.yml: " + exception.getMessage());
+                var configResult = configManager.parse();
+                var chatResult = chatManager.load();
+                if (configResult.hasErrors() || chatResult.hasErrors()) {
+                    scheduler.runGlobal(() -> {
+                        reloading.set(false);
+                        if (!stopping) {
+                            configResult.errors().forEach(error -> reply.accept(Text.error(error)));
+                            chatResult.errors().forEach(error -> reply.accept(Text.error(error)));
+                            reply.accept(Text.error("Reload aborted; no changes were applied."));
+                        }
+                    });
+                    return;
+                }
+                NamePool pool = namePoolManager.load();
+                IdentityManager parsed = new IdentityManager(folder, logger);
+                parsed.load(pool);
+                if (parsed.isDirty() && !stopping) {
+                    parsed.saveNow();
+                }
+                if (!stopping) {
+                    scheduler.runGlobal(() -> {
+                        try {
+                            if (!stopping) {
+                                applyReload(configResult, chatResult, pool, parsed, reply);
+                            }
+                        } finally {
+                            reloading.set(false);
+                        }
+                    });
+                }
+            } catch (IOException | RuntimeException exception) {
+                reloading.set(false);
+                if (!stopping) {
+                    scheduler.runGlobal(() -> reply.accept(Text.error("Reload failed: " + exception.getMessage())));
+                }
             }
+        });
+    }
+
+    private void applyReload(ConfigLoader.LoadResult configResult, ChatConfigLoader.Result chatResult,
+                             NamePool pool, IdentityManager parsed,
+                             java.util.function.Consumer<net.kyori.adventure.text.Component> reply) {
+        synchronized (spawnService) {
+            spawnService.cancelBatch();
+            configManager.apply(configResult.settings());
+            identityManager.replaceWith(parsed);
+            registry.snapshot().forEach(fake -> identityManager.ensure(fake.identity().name()));
         }
 
         Settings next = configResult.settings();
@@ -207,24 +247,18 @@ public final class PhantomPlayers extends JavaPlugin {
         presentation.updateSettings(next);
         skins.apply(next.profiles());
         chatManager.apply(chatResult.config(), next.chat().broadcastToConsole());
-        if (placeholders != null && placeholders.install(this::placeholderStats,
+        if (placeholders != null && placeholders.available() && placeholders.install(this::placeholderStats,
                 getDescription().getVersion(), expansion -> expansion.register())
                 && placeholderLogged.compareAndSet(false, true)) {
             getLogger().info("PlaceholderAPI expansion \"phantomplayers\" is registered.");
         }
         presentation.syncAll();
 
-        sender.sendMessage(Text.success("Reloaded configuration, " + pool.size() + " pool names, "
+        reply.accept(Text.success("Reloaded configuration, " + pool.size() + " pool names, "
                 + identityManager.size() + " identities, and " + chatResult.config().templates().size()
                 + " chat templates."));
         if (!chatResult.config().canRun() && chatResult.config().settings().enabled()) {
-            sender.sendMessage(Text.warn("Simulated chat is not running because no valid templates are loaded."));
-        }
-    }
-
-    private void reportErrors(CommandSender sender, List<String> errors) {
-        for (String error : errors) {
-            sender.sendMessage(Text.error(error));
+            reply.accept(Text.warn("Simulated chat is not running because no valid templates are loaded."));
         }
     }
 
@@ -234,10 +268,6 @@ public final class PhantomPlayers extends JavaPlugin {
             return;
         }
         try {
-            if (getResource(resource) == null) {
-                getLogger().warning("Bundled resource " + resource + " is missing; skipping.");
-                return;
-            }
             saveResource(resource, false);
         } catch (IllegalArgumentException exception) {
             getLogger().warning("Unable to write default " + resource + ": " + exception.getMessage());

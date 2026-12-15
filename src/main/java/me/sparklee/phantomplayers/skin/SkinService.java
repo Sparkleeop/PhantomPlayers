@@ -14,13 +14,14 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -33,6 +34,8 @@ public final class SkinService implements AutoCloseable {
     private final Metrics metrics;
     private final Path cacheFile;
     private final AtomicReference<SkinManager> manager = new AtomicReference<>();
+    static final int MAX_QUEUED = 256;
+    private final AtomicBoolean dirty = new AtomicBoolean();
     private final AtomicBoolean saveScheduled = new AtomicBoolean();
     private final Object saveLock = new Object();
     private final AtomicInteger threadCounter = new AtomicInteger();
@@ -48,7 +51,7 @@ public final class SkinService implements AutoCloseable {
         this.cacheFile = plugin.getDataFolder().toPath().resolve("cache").resolve("profiles.yml");
     }
 
-    public void apply(Settings.Profiles next) {
+    public synchronized void apply(Settings.Profiles next) {
         if (closed) {
             return;
         }
@@ -56,7 +59,6 @@ public final class SkinService implements AutoCloseable {
         if (old != null && next.equals(profiles)) {
             return;
         }
-        saveNow();
         manager.set(null);
         if (old != null) {
             old.close();
@@ -79,11 +81,17 @@ public final class SkinService implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         };
-        ExecutorService executor = Executors.newFixedThreadPool(next.maxConcurrentRequests(), factory);
+        ExecutorService executor = newLookupPool(next.maxConcurrentRequests(), factory);
         SkinManager created = new SkinManager(cache, lookup, executor, next.maxConcurrentRequests(),
                 next.retryAttempts(), next.retryBackoffMillis(), SkinService::sleepUnchecked,
                 System::currentTimeMillis, () -> fallback, this::onLookupWarning, this::scheduleSave);
         manager.set(created);
+    }
+
+    static ThreadPoolExecutor newLookupPool(int threads, ThreadFactory factory) {
+        // AbortPolicy: SkinManager completes rejected work with the fallback, never on the tick thread.
+        return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(MAX_QUEUED), factory, new ThreadPoolExecutor.AbortPolicy());
     }
 
     private static void sleepUnchecked(long millis) {
@@ -119,6 +127,7 @@ public final class SkinService implements AutoCloseable {
         }
         synchronized (saveLock) {
             ProfileCache cache = current.cache();
+            cache.prune(System.currentTimeMillis());
             YamlConfiguration configuration = new YamlConfiguration();
             configuration.options().setHeader(List.of(
                     "PhantomPlayers resolved profile cache.",
@@ -142,16 +151,17 @@ public final class SkinService implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (closed) {
             return;
         }
         closed = true;
-        saveNow();
-        SkinManager current = manager.getAndSet(null);
+        SkinManager current = manager.get();
         if (current != null) {
             current.close();
         }
+        saveNow();
+        manager.set(null);
     }
 
     public Settings.Profiles profiles() {
@@ -159,18 +169,33 @@ public final class SkinService implements AutoCloseable {
     }
 
     private void scheduleSave() {
-        if (closed) {
-            return;
-        }
-        if (!saveScheduled.compareAndSet(false, true)) {
+        dirty.set(true);
+        if (closed || !saveScheduled.compareAndSet(false, true)) {
             return;
         }
         try {
-            scheduler.runAsync(() -> {
-                saveScheduled.set(false);
-                saveNow();
+            scheduler.runGlobalLater(100L, () -> {
+                if (closed) {
+                    return;
+                }
+                try {
+                    scheduler.runAsync(() -> {
+                        try {
+                            if (!closed && dirty.getAndSet(false)) {
+                                saveNow();
+                            }
+                        } finally {
+                            saveScheduled.set(false);
+                            if (dirty.get()) {
+                                scheduleSave();
+                            }
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    saveScheduled.set(false);
+                }
             });
-        } catch (RuntimeException exception) {
+        } catch (RuntimeException e) {
             saveScheduled.set(false);
         }
     }
@@ -196,7 +221,6 @@ public final class SkinService implements AutoCloseable {
         if (entries == null) {
             return cache;
         }
-        Map<String, CacheEntry> loaded = new LinkedHashMap<>();
         List<String> invalid = new ArrayList<>();
         for (String key : entries.getKeys(false)) {
             ConfigurationSection section = entries.getConfigurationSection(key);
@@ -214,13 +238,12 @@ public final class SkinService implements AutoCloseable {
             }
             SkinData skin = new SkinData(section.getString("value", ""), section.getString("signature", ""));
             long fetchedAt = section.getLong("fetched-at", 0L);
-            loaded.put(key, new CacheEntry(skin, status, fetchedAt));
+            cache.put(key, new CacheEntry(skin, status, fetchedAt));
         }
         if (!invalid.isEmpty()) {
             plugin.getLogger().warning("Profile cache: skipped " + invalid.size() + " invalid entr"
                     + (invalid.size() == 1 ? "y" : "ies"));
         }
-        cache.putAll(loaded);
         cache.prune(System.currentTimeMillis());
         return cache;
     }

@@ -46,6 +46,7 @@ public final class PresentationManager {
     private final PingManager pings;
     private final JoinQuitCompatibility joinQuit = new JoinQuitCompatibility();
     private final Map<String, Entry> entries = new ConcurrentHashMap<>();
+    private final Set<Entry> falling = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean syncRunning = new AtomicBoolean();
 
     private volatile Settings settings;
@@ -63,16 +64,23 @@ public final class PresentationManager {
         this.pings.apply(settings.ping());
     }
 
-    public void start() {
+    public synchronized void start() {
         if (syncTask != null) {
             syncTask.cancel();
         }
+        if (fallTask != null) {
+            fallTask.cancel();
+            fallTask = null;
+        }
         long interval = settings.presentation().syncIntervalTicks();
-        syncTask = scheduler.runGlobalRepeating(interval, interval, this::syncAll);
-        fallTask = scheduler.runGlobalRepeating(2L, 2L, this::tickGravity);
+        syncTask = scheduler.runGlobalRepeating(interval, interval, () -> syncAll(false));
+        if (settings.presentation().gravity()) {
+            fallTask = scheduler.runGlobalRepeating(2L, 2L, this::tickGravity);
+        }
     }
 
-    public void stop() {
+    public synchronized void stop() {
+        falling.clear();
         pings.stop();
         if (syncTask != null) {
             syncTask.cancel();
@@ -97,17 +105,15 @@ public final class PresentationManager {
         Settings previous = this.settings;
         this.settings = next;
         if (previous.presentation().syncIntervalTicks() != next.presentation().syncIntervalTicks()
+                || previous.presentation().gravity() != next.presentation().gravity()
                 || syncTask == null) {
             start();
-        }
-        if (previous.presentation().tabList() != next.presentation().tabList()) {
-            syncAll();
         }
         if (previous.presentation().gravity() != next.presentation().gravity()) {
             if (next.presentation().gravity()) {
                 entries.values().forEach(this::beginFall);
             } else {
-                entries.values().forEach(entry -> entry.falling = false);
+                falling.clear();
             }
         }
         if (!previous.ping().equals(next.ping())) {
@@ -115,9 +121,6 @@ public final class PresentationManager {
             List<Entry> all = new ArrayList<>(entries.values());
             for (Entry entry : all) {
                 entry.latency = pings.allocate(entry.fake.identity().name());
-            }
-            if (!all.isEmpty()) {
-                sendTab(all);
             }
         }
     }
@@ -160,6 +163,7 @@ public final class PresentationManager {
         for (ActiveFakePlayer fake : fakes) {
             Entry entry = entries.remove(NameRules.key(fake.identity().name()));
             if (entry != null) {
+                falling.remove(entry);
                 removed.add(entry);
                 ids.add(entry.fake.identity().uuid());
                 joinQuit.recordDespawn(entry.fake.identity().name());
@@ -169,30 +173,36 @@ public final class PresentationManager {
         if (removed.isEmpty()) {
             return;
         }
+        if (Bukkit.getOnlinePlayers().isEmpty()) {
+            return;
+        }
         Object removePacket = packets.tabRemove(ids);
+        // One entity task per viewer, instead of one for every (viewer, fake) pair.
+        int[] entityIds = removed.stream().mapToInt(e -> e.entityId.get()).filter(id -> id > 0).toArray();
+        Object removeEntities = entityIds.length == 0 ? null : packets.removeEntities(entityIds);
         for (Player viewer : Bukkit.getOnlinePlayers()) {
-            sendTabTo(viewer, removePacket);
-        }
-        for (Entry entry : removed) {
-            int entityId = entry.entityId.get();
-            if (entityId <= 0) {
-                entry.viewers.clear();
-                continue;
-            }
-            Object removeEntities = packets.removeEntities(new int[]{entityId});
-            for (UUID viewerId : List.copyOf(entry.viewers)) {
-                Player viewer = Bukkit.getPlayer(viewerId);
-                if (viewer != null) {
-                    scheduleEntitySend(viewer, removeEntities);
+            scheduler.runForPlayer(viewer, () -> {
+                if (viewer.isOnline()) {
+                    packets.send(viewer, removePacket);
+                    if (removeEntities != null) {
+                        packets.send(viewer, removeEntities);
+                    }
                 }
-            }
-            entry.viewers.clear();
+            });
         }
+    }
+
+    public boolean hasSkin(String key, SkinData skin) {
+        Entry entry = entries.get(key);
+        return entry != null && Objects.equals(entry.skin, skin);
     }
 
     public void updateSkin(String name, SkinData skin) {
         Entry entry = entries.get(NameRules.key(name));
         if (entry == null) {
+            return;
+        }
+        if (Objects.equals(skin, entry.skin)) {
             return;
         }
         entry.skin = skin;
@@ -232,7 +242,7 @@ public final class PresentationManager {
         if (snapshot.isEmpty()) {
             return;
         }
-        sendTabTo(viewer, buildTab(snapshot));
+        sendTabTo(viewer, tabPackets(snapshot));
         scheduleReconcile(viewer, snapshot);
     }
 
@@ -262,7 +272,7 @@ public final class PresentationManager {
         if (snapshot.isEmpty()) {
             return;
         }
-        sendTabTo(viewer, buildTab(snapshot));
+        sendTabTo(viewer, tabPackets(snapshot));
         // Clear the membership outside the entity task so a dropped task still lets the periodic
         // reconciliation re-add the entities instead of believing the viewer already has them.
         forgetViewer(viewer.getUniqueId());
@@ -277,7 +287,7 @@ public final class PresentationManager {
                 }
             });
         } catch (RuntimeException exception) {
-            warn("schedule reconciliation for " + viewer.getName(), exception);
+            warn("schedule viewer reconciliation", exception);
         }
     }
 
@@ -288,7 +298,11 @@ public final class PresentationManager {
     }
 
     public void syncAll() {
-        if (!syncRunning.compareAndSet(false, true)) {
+        syncAll(true);
+    }
+
+    private void syncAll(boolean refreshTab) {
+        if (entries.isEmpty() || !syncRunning.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -296,9 +310,11 @@ public final class PresentationManager {
             if (snapshot.isEmpty()) {
                 return;
             }
-            Object tabPacket = buildTab(snapshot);
+            // Spawn, join retries, reload, skin and ping changes already update the TAB list.
+            if (refreshTab) {
+                sendTab(snapshot);
+            }
             for (Player viewer : Bukkit.getOnlinePlayers()) {
-                sendTabTo(viewer, tabPacket);
                 scheduleReconcile(viewer, snapshot);
             }
             for (Entry entry : snapshot) {
@@ -328,9 +344,11 @@ public final class PresentationManager {
             if (entries.get(NameRules.key(entry.fake.identity().name())) != entry) {
                 continue;
             }
-            Location fakeLocation = fakeLocation(entry);
-            boolean eligible = fakeLocation != null && Objects.equals(viewerWorld, fakeLocation.getWorld())
-                    && viewerLocation.distanceSquared(fakeLocation) <= maxDistanceSquared;
+            double dx = viewerLocation.getX() - entry.x;
+            double dy = viewerLocation.getY() - entry.y;
+            double dz = viewerLocation.getZ() - entry.z;
+            boolean eligible = viewerWorld.getName().equals(entry.fake.location().world())
+                    && dx * dx + dy * dy + dz * dz <= maxDistanceSquared;
             int entityId = entry.entityId.get();
             if (!eligible) {
                 if (entityId > 0 && entry.viewers.remove(viewerId)) {
@@ -437,13 +455,22 @@ public final class PresentationManager {
     }
 
     private void sendTab(List<Entry> snapshot) {
-        if (snapshot.isEmpty()) {
+        if (snapshot.isEmpty() || Bukkit.getOnlinePlayers().isEmpty()) {
             return;
         }
-        Object packet = buildTab(snapshot);
+        List<Object> updates = tabPackets(snapshot);
         for (Player viewer : Bukkit.getOnlinePlayers()) {
-            sendTabTo(viewer, packet);
+            sendTabTo(viewer, updates);
         }
+    }
+
+    private List<Object> tabPackets(List<Entry> snapshot) {
+        // Keep textured profiles in small packets, even with a large population.
+        List<Object> result = new ArrayList<>();
+        for (int start = 0; start < snapshot.size(); start += 128) {
+            result.add(buildTab(snapshot.subList(start, Math.min(start + 128, snapshot.size()))));
+        }
+        return List.copyOf(result);
     }
 
     private Object buildTab(List<Entry> snapshot) {
@@ -473,19 +500,18 @@ public final class PresentationManager {
         }
     }
 
-    /**
-     * Player-info packets are written on the connection's netty thread, so they can be sent from
-     * any thread and must not depend on a player entity scheduler being ready.
-     */
-    private void sendTabTo(Player viewer, Object packet) {
-        if (!viewer.isOnline()) {
-            return;
-        }
-        try {
-            packets.send(viewer, packet);
-        } catch (RuntimeException exception) {
-            warn("send player-info update to " + viewer.getName(), exception);
-        }
+    private void sendTabTo(Player viewer, List<Object> updates) {
+        scheduler.runForPlayer(viewer, () -> {
+            if (viewer.isOnline()) {
+                try {
+                    for (Object packet : updates) {
+                        packets.send(viewer, packet);
+                    }
+                } catch (RuntimeException exception) {
+                    warn("send player-info update to " + viewer.getName(), exception);
+                }
+            }
+        });
     }
 
     private void scheduleEntitySend(Player viewer, Object packet) {
@@ -516,16 +542,24 @@ public final class PresentationManager {
                         || entry.entityId.get() != entityId) {
                     return;
                 }
+                if (!settings.presentation().gravity()
+                        || !world.isChunkLoaded(probe.getBlockX() >> 4, probe.getBlockZ() >> 4)) {
+                    return;
+                }
                 int groundY = world.getHighestBlockYAt(probe.getBlockX(), probe.getBlockZ(),
                         HeightMap.MOTION_BLOCKING_NO_LEAVES);
                 double targetY = Math.max(world.getMinHeight() + 1.0D, groundY + 1.0D);
                 if (entry.y <= targetY) {
-                    entry.falling = false;
+                    falling.remove(entry);
                     return;
                 }
                 entry.fallTargetY = targetY;
                 entry.fallVelocity = 0.0D;
-                entry.falling = true;
+                falling.add(entry);
+                if (!settings.presentation().gravity()
+                        || entries.get(NameRules.key(entry.fake.identity().name())) != entry) {
+                    falling.remove(entry);
+                }
             });
         } catch (RuntimeException ignored) {
             // Scheduler unavailable during shutdown.
@@ -533,33 +567,30 @@ public final class PresentationManager {
     }
 
     private void tickGravity() {
-        if (!settings.presentation().gravity()) {
-            for (Entry entry : entries.values()) {
-                entry.falling = false;
-            }
+        if (!settings.presentation().gravity() || falling.isEmpty()) {
             return;
         }
-        for (Entry entry : entries.values()) {
-            if (!entry.falling) {
-                continue;
-            }
+        for (Entry entry : falling) {
             int entityId = entry.entityId.get();
             if (entityId <= 0) {
-                entry.falling = false;
+                falling.remove(entry);
                 continue;
             }
             double velocity = Math.min(4.0D, entry.fallVelocity + 0.16D);
             double nextY = entry.y - velocity;
             if (nextY <= entry.fallTargetY) {
                 nextY = entry.fallTargetY;
-                entry.falling = false;
+                falling.remove(entry);
             } else {
                 entry.fallVelocity = velocity;
             }
             entry.y = nextY;
+            if (entry.viewers.isEmpty()) {
+                continue;
+            }
             Location location = fakeLocation(entry);
             if (location == null) {
-                entry.falling = false;
+                falling.remove(entry);
                 continue;
             }
             Object packet = packets.teleportEntity(entityId, location);
@@ -605,7 +636,6 @@ public final class PresentationManager {
         private volatile double z;
         private volatile float yaw;
         private volatile float pitch;
-        private volatile boolean falling;
         private volatile double fallVelocity;
         private volatile double fallTargetY;
 

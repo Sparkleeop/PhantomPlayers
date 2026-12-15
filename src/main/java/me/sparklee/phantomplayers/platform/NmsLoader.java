@@ -12,7 +12,7 @@ public final class NmsLoader {
         if (!platform.verified()) {
             if (!allowUntested) {
                 throw new CompatibilityException("Unsupported server version " + platform.minecraftVersion()
-                        + "; verified versions are Paper/Folia 1.21.11 and 26.3, and "
+                        + "; verified versions are Paper/Folia 1.21.11, 26.2 and 26.3, and "
                         + "compatibility.allow-untested-adapters is false");
             }
             logger.warning("Minecraft " + platform.minecraftVersion()
